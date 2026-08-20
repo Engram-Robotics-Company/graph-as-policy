@@ -20,6 +20,11 @@ Providers:
 - ``vertex`` — Vertex AI via ``google-genai`` (Gemini models), with a
   native function-calling tool loop. Lazy import; install the
   ``[vertex]`` extra.
+- ``gemini`` — the plain Gemini API via ``google-genai``, authenticated by
+  ``GEMINI_API_KEY`` / ``GOOGLE_API_KEY`` instead of ADC. Shares vertex's
+  call path and tool loop; differs only in client construction, so a
+  deployment already holding a Gemini key needs no cloud credentials.
+  (Local addition — see agent/vendor/README.md.)
 
 A small disk cache (keyed on provider+model+prompt hash) memoizes
 :func:`complete` responses when ``cache_dir`` (or ``GAP_LLM_CACHE_DIR``)
@@ -59,6 +64,7 @@ _INITIAL_BACKOFF = 2.0  # seconds
 DEFAULT_MODELS: dict[str, str] = {
     "openrouter": "gemini-3.1-flash-lite-preview",
     "vertex": "gemini-3.1-flash-lite-preview",
+    "gemini": "gemini-3.1-flash-lite-preview",
 }
 
 # Per-event-loop semaphores for rate limiting concurrent LLM requests.
@@ -71,6 +77,9 @@ _llm_semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, 
 
 # Cached Vertex AI Gemini clients (keyed by (project_id, region)).
 _vertex_gemini_clients: dict[tuple[str, str], Any] = {}
+
+# Cached API-key Gemini clients (keyed by api key) for the ``gemini`` provider.
+_gemini_api_clients: dict[str, Any] = {}
 
 # Test seam: when set, httpx clients are built with this transport
 # (httpx.MockTransport in the unit tests).
@@ -436,6 +445,10 @@ _VERTEX_HINT = (
     "pip install 'graph-as-policy[vertex]'"
 )
 
+_GEMINI_HINT = (
+    "The 'gemini' provider needs the google-genai SDK: pip install google-genai"
+)
+
 
 def _vertex_project(config: LlmConfig) -> str:
     """Resolve the GCP project: config wins, then the documented env var.
@@ -477,6 +490,46 @@ def _vertex_gemini_client(config: LlmConfig) -> Any:
     return client
 
 
+def _gemini_api_client(config: LlmConfig) -> Any:
+    """google-genai client authenticated by API key (the ``gemini`` provider).
+
+    The ``vertex`` provider authenticates through ADC and needs a project +
+    region; this is the plain Gemini API path, where the entire config is one
+    key — so a deployment that already ships ``GEMINI_API_KEY`` needs no
+    additional cloud credentials.
+    """
+    try:
+        from google import genai
+    except ImportError as e:  # pragma: no cover - import-guarded
+        raise ImportError(_GEMINI_HINT) from e
+    api_key = (
+        config.api_key
+        or os.environ.get("GEMINI_API_KEY", "")
+        or os.environ.get("GOOGLE_API_KEY", "")
+    ).strip()
+    if not api_key:
+        raise RuntimeError(
+            "provider 'gemini' requires GEMINI_API_KEY (or GOOGLE_API_KEY), or "
+            "LlmConfig.api_key; for ADC-authenticated Vertex use provider 'vertex'"
+        )
+    client = _gemini_api_clients.get(api_key)
+    if client is None:
+        client = genai.Client(api_key=api_key)
+        _gemini_api_clients[api_key] = client
+    return client
+
+
+def _gemini_client(config: LlmConfig) -> Any:
+    """Pick the google-genai client for whichever Gemini-backed provider is set.
+
+    Both providers share one call path and one tool loop; they differ only in
+    how the client authenticates.
+    """
+    if config.provider == "gemini":
+        return _gemini_api_client(config)
+    return _vertex_gemini_client(config)
+
+
 async def _call_vertex_async(
     config: LlmConfig, system: str, messages: list[dict],
 ) -> str:
@@ -487,7 +540,7 @@ async def _call_vertex_async(
 
     from google.genai import types
 
-    client = _vertex_gemini_client(config)
+    client = _gemini_client(config)
     contents = [
         types.Content(
             role="model" if m.get("role") == "assistant" else "user",
@@ -528,7 +581,7 @@ async def _vertex_gemini_tool_loop(
     """
     from google.genai import types
 
-    client = _vertex_gemini_client(config)
+    client = _gemini_client(config)
     model = _resolve_model(config)
     gemini_tools = [types.Tool(function_declarations=[
         {
@@ -643,7 +696,7 @@ async def complete(
 
     sem = _get_semaphore(config.max_concurrent_requests)
 
-    if config.provider == "vertex":
+    if config.provider in ("vertex", "gemini"):
         call = _call_vertex_async
     elif config.provider == "openrouter":
         call = _call_openrouter_async
@@ -710,7 +763,7 @@ async def complete_with_tools(
             return await _openrouter_tool_loop(
                 config, system, messages, tools, tool_handler, max_rounds,
             )
-        if config.provider == "vertex":
+        if config.provider in ("vertex", "gemini"):
             _reject_claude_on_vertex(_resolve_model(config))
             return await _vertex_gemini_tool_loop(
                 config, system, messages, tools, tool_handler, max_rounds,
