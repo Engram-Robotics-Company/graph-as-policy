@@ -76,6 +76,7 @@ def execute(
     checkpoints: str = "warn",
     max_node_workers: int = 8,
     policies: dict[str, dict[str, Any]] | None = None,
+    on_executor: Any = None,
 ) -> ExecutionResult:
     """Execute a workflow graph and return an :class:`ExecutionResult`.
 
@@ -111,6 +112,11 @@ def execute(
             Policy skills otherwise auto-resolve to their shipped preset, so
             this is only needed to point a policy at an external/custom
             server.
+        on_executor: Optional callback invoked with the constructed
+            :class:`WorkflowExecutor` before ``execute()`` runs — the seam
+            for installing :class:`~gap.runtime.tracing.DagTrace` lifecycle
+            hooks (``on_node_start`` / ``on_node_end``), which are otherwise
+            unreachable through this facade.
 
     Never raises on workflow failure — the exception lands in
     ``result.error`` with ``result.success == False``.
@@ -189,6 +195,8 @@ def execute(
         )
         if inputs:
             executor.initial_inputs.update(inputs)
+        if on_executor is not None:
+            on_executor(executor)
         executor.execute()
     except Exception as exc:
         error = exc
