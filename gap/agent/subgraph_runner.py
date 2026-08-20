@@ -471,7 +471,7 @@ class SubgraphRunner:
         *,
         bound_codegen_tools: list,
         ctx: CodegenContext,
-        max_tool_rounds: int = 6,
+        max_tool_rounds: int = 16,
     ) -> str:
         """Single LLM call; codegen meta-tools bind through the provider
         tool-use loop when the agent declared any."""
